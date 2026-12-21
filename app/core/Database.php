@@ -30,6 +30,10 @@ class Database
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                 PDO::ATTR_EMULATE_PREPARES   => false,
             ]);
+
+            // Samakan zona waktu sesi MySQL dengan PHP agar NOW() dan time()
+            // tidak berbeda saat membandingkan expires_at hold.
+            self::$instance->exec('SET time_zone = ' . self::$instance->quote(date('P')));
         }
 
         return self::$instance;

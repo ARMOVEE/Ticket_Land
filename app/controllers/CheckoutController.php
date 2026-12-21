@@ -203,6 +203,46 @@ class CheckoutController extends Controller
         return null;
     }
 
+    private function respondPaidInvoice(array $invoice): void
+    {
+        $isReplay = !empty($invoice['idempotent_replay']);
+        unset($invoice['idempotent_replay']);
+
+        if (!$isReplay) {
+            // (5) Kirim email faktur / invoice resmi lewat Mailer (PHPMailer SMTP / fallback log)
+            \App\Core\Mailer::sendInvoiceEmail($invoice);
+
+            $pelakuLog = !empty($_SESSION['customer']['email']) ? (string) $_SESSION['customer']['email'] : 'tamu (' . $invoice['pemesan']['email'] . ')';
+
+            // (6) Activity log recorded
+            $log = new ActivityLog();
+            $log->record(
+                null,
+                $pelakuLog,
+                'create',
+                'orders',
+                "Pemesanan tiket lunas {$invoice['nomor_invoice']} ({$invoice['jumlah']} tiket {$invoice['kategori_tiket_nama']}) untuk event {$invoice['event_nama']}."
+            );
+        }
+
+        $emailSubject = "Ticket Land - Invoice {$invoice['nomor_invoice']} - {$invoice['event_nama']}";
+
+        // Kode unik dan link pembatalan TIDAK BOLEH muncul di halaman web mana pun
+        $webInvoice = $invoice;
+        unset($webInvoice['cancel_code']);
+
+        $this->json([
+            'ok'                 => true,
+            'invoice'            => $webInvoice,
+            'email_notification' => [
+                'recipient' => $invoice['pemesan']['email'],
+                'sender'    => 'Ticket Land <no-reply@ticketland.id>',
+                'subject'   => $emailSubject,
+                'status'    => 'terkirim',
+            ],
+        ]);
+    }
+
     public function pay(): void
     {
         $input = $this->readInput();
@@ -210,6 +250,19 @@ class CheckoutController extends Controller
         if (!$this->verifyCsrf()) {
             $this->json(['ok' => false, 'message' => 'Token keamanan (CSRF) tidak valid. Muat ulang halaman.'], 403);
             return;
+        }
+
+        $orderModel = new Order();
+        $inputToken = trim((string) ($input['checkout_token'] ?? ''));
+
+        // Retry idempoten: token yang sudah pernah dibayar mengembalikan invoice
+        // yang sama tanpa mengirim email atau mencatat aktivitas dua kali.
+        if ($inputToken !== '') {
+            $existingReceipt = $orderModel->findPaidOrderReceiptByToken($inputToken);
+            if ($existingReceipt !== null) {
+                $this->respondPaidInvoice($existingReceipt);
+                return;
+            }
         }
 
         $session = $_SESSION['checkout_session'] ?? null;
@@ -221,8 +274,6 @@ class CheckoutController extends Controller
             ], 408);
             return;
         }
-
-        $orderModel = new Order();
 
         if (time() > (int) $session['expires_at']) {
             if (!empty($session['token'])) {
@@ -245,7 +296,7 @@ class CheckoutController extends Controller
             return;
         }
 
-        $clientToken = (string) ($input['checkout_token'] ?? '');
+        $clientToken = $inputToken;
         if ($clientToken !== '' && !hash_equals((string) $session['token'], $clientToken)) {
             $this->json([
                 'ok'      => false,
@@ -288,7 +339,6 @@ class CheckoutController extends Controller
         $akunUserId = !empty($_SESSION['customer']['id']) ? (int) $_SESSION['customer']['id'] : null;
 
         try {
-            $orderModel = new Order();
             $invoice = $orderModel->createPaidOrder([
                 'ticket_category_id' => $tcId,
                 'jumlah'             => $jumlah,
@@ -302,36 +352,7 @@ class CheckoutController extends Controller
             $_SESSION['checkout_session']['paid'] = true;
             unset($_SESSION['checkout_session']);
 
-            // (5) Kirim email faktur / invoice resmi lewat Mailer (PHPMailer SMTP / fallback log)
-            \App\Core\Mailer::sendInvoiceEmail($invoice);
-
-            $emailSubject = "Ticket Land - Invoice {$invoice['nomor_invoice']} - {$invoice['event_nama']}";
-            $pelakuLog = !empty($_SESSION['customer']['email']) ? (string) $_SESSION['customer']['email'] : 'tamu (' . $invoice['pemesan']['email'] . ')';
-
-            // (6) Activity log recorded
-            $log = new ActivityLog();
-            $log->record(
-                null,
-                $pelakuLog,
-                'create',
-                'orders',
-                "Pemesanan tiket lunas {$invoice['nomor_invoice']} ({$invoice['jumlah']} tiket {$invoice['kategori_tiket_nama']}) untuk event {$invoice['event_nama']}."
-            );
-
-            // Kode unik dan link pembatalan TIDAK BOLEH muncul di halaman web mana pun
-            $webInvoice = $invoice;
-            unset($webInvoice['cancel_code']);
-
-            $this->json([
-                'ok'                 => true,
-                'invoice'            => $webInvoice,
-                'email_notification' => [
-                    'recipient' => $invoice['pemesan']['email'],
-                    'sender'    => 'Ticket Land <no-reply@ticketland.id>',
-                    'subject'   => $emailSubject,
-                    'status'    => 'terkirim',
-                ],
-            ]);
+            $this->respondPaidInvoice($invoice);
         } catch (\Throwable $e) {
             $this->json([
                 'ok'      => false,

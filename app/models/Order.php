@@ -69,24 +69,59 @@ class Order extends Model
      */
     public function releaseExpiredHolds(?int $ticketCategoryId = null): int
     {
-        $sql = 'SELECT id, event_id, ticket_category_id, jumlah, catatan
-                FROM stock_transactions
-                WHERE status_hold = "HOLD" AND expires_at <= NOW()';
-        $params = [];
-        if ($ticketCategoryId !== null) {
-            $sql .= ' AND ticket_category_id = :tcid';
-            $params[':tcid'] = $ticketCategoryId;
-        }
-        $sql .= ' FOR UPDATE';
-
         $inTrans = $this->db->inTransaction();
         if (!$inTrans) {
             $this->db->beginTransaction();
         }
 
         try {
-            $stmt = $this->db->prepare($sql);
-            $stmt->execute($params);
+            // Kunci baris ticket_categories lebih dulu, selalu dalam urutan id naik.
+            // Urutan ini dipakai juga oleh holdStock(), createPaidOrder(), dan cancelOrder()
+            // agar tidak terjadi deadlock antara pelepasan hold dan pembayaran.
+            if ($ticketCategoryId !== null) {
+                $stmtLockCategory = $this->db->prepare(
+                    'SELECT id FROM ticket_categories WHERE id = :id FOR UPDATE'
+                );
+                $stmtLockCategory->execute([':id' => $ticketCategoryId]);
+                $categoryIds = $stmtLockCategory->fetch() ? [$ticketCategoryId] : [];
+            } else {
+                $stmtCategories = $this->db->query(
+                    'SELECT DISTINCT ticket_category_id
+                     FROM stock_transactions
+                     WHERE status_hold = "HOLD" AND expires_at <= NOW()
+                     ORDER BY ticket_category_id ASC'
+                );
+                $categoryIds = array_map('intval', array_column($stmtCategories->fetchAll(), 'ticket_category_id'));
+
+                if ($categoryIds) {
+                    $placeholders = implode(',', array_fill(0, count($categoryIds), '?'));
+                    $stmtLockCategories = $this->db->prepare(
+                        "SELECT id FROM ticket_categories
+                         WHERE id IN ($placeholders)
+                         ORDER BY id ASC
+                         FOR UPDATE"
+                    );
+                    $stmtLockCategories->execute($categoryIds);
+                }
+            }
+
+            if (!$categoryIds) {
+                if (!$inTrans) {
+                    $this->db->commit();
+                }
+                return 0;
+            }
+
+            $placeholders = implode(',', array_fill(0, count($categoryIds), '?'));
+            $stmt = $this->db->prepare(
+                "SELECT id, event_id, ticket_category_id, jumlah, catatan
+                 FROM stock_transactions
+                 WHERE status_hold = 'HOLD' AND expires_at <= NOW()
+                   AND ticket_category_id IN ($placeholders)
+                 ORDER BY id ASC
+                 FOR UPDATE"
+            );
+            $stmt->execute($categoryIds);
             $expiredRows = $stmt->fetchAll();
 
             $releasedCount = 0;
@@ -149,6 +184,22 @@ class Order extends Model
 
         $this->db->beginTransaction();
         try {
+            // 0. Kunci baris kategori lebih dulu, lalu lepas hold kedaluwarsa.
+            //    Urutan kunci: ticket_categories -> stock_transactions.
+            $stmtLockTc = $this->db->prepare(
+                'SELECT id FROM ticket_categories WHERE id = :id FOR UPDATE'
+            );
+            $stmtLockTc->execute([':id' => $ticketCategoryId]);
+
+            if (!$stmtLockTc->fetch()) {
+                $this->db->rollBack();
+                return [
+                    'ok'      => false,
+                    'message' => 'Kategori tiket atau event tidak ditemukan.',
+                    'sisa'    => 0,
+                ];
+            }
+
             // 1. Release expired holds first (lazy release)
             $this->releaseExpiredHolds($ticketCategoryId);
 
@@ -216,7 +267,10 @@ class Order extends Model
 
             $eventId = (int) $tc['event_id'];
             $stokSisaBaru = (int) $tc['stok_sisa'];
-            $expiresAt = date('Y-m-d H:i:s', time() + $durationSeconds);
+            $stmtExpires = $this->db->query(
+                'SELECT DATE_ADD(NOW(), INTERVAL ' . max(1, $durationSeconds) . ' SECOND)'
+            );
+            $expiresAt = (string) $stmtExpires->fetchColumn();
 
             // 3. Record hold in stock_transactions
             $stmtHold = $this->db->prepare(
@@ -276,10 +330,32 @@ class Order extends Model
 
         $this->db->beginTransaction();
         try {
+            // Cari kategori tanpa kunci, lalu kunci kategori lebih dulu (urutan global).
+            $stmtLookup = $this->db->prepare(
+                'SELECT ticket_category_id
+                 FROM stock_transactions
+                 WHERE checkout_token = :token AND status_hold = "HOLD"
+                 ORDER BY id DESC
+                 LIMIT 1'
+            );
+            $stmtLookup->execute([':token' => $checkoutToken]);
+            $lookup = $stmtLookup->fetch();
+
+            if (!$lookup) {
+                $this->db->commit();
+                return false;
+            }
+
+            $tcid = (int) $lookup['ticket_category_id'];
+            $stmtLockTc = $this->db->prepare('SELECT id FROM ticket_categories WHERE id = :id FOR UPDATE');
+            $stmtLockTc->execute([':id' => $tcid]);
+
             $stmt = $this->db->prepare(
                 'SELECT id, ticket_category_id, jumlah
                  FROM stock_transactions
                  WHERE checkout_token = :token AND status_hold = "HOLD"
+                 ORDER BY id DESC
+                 LIMIT 1
                  FOR UPDATE'
             );
             $stmt->execute([':token' => $checkoutToken]);
@@ -334,10 +410,37 @@ class Order extends Model
 
         $this->db->beginTransaction();
         try {
-            $stmt = $this->db->prepare(
-                'SELECT id, ticket_category_id, jumlah, expires_at
+            // Cari kategori tanpa kunci, lalu kunci kategori lebih dulu (urutan global),
+            // baru kunci baris hold.
+            $stmtLookup = $this->db->prepare(
+                'SELECT ticket_category_id
                  FROM stock_transactions
                  WHERE checkout_token = :token AND status_hold = "HOLD"
+                 ORDER BY id DESC
+                 LIMIT 1'
+            );
+            $stmtLookup->execute([':token' => $checkoutToken]);
+            $lookup = $stmtLookup->fetch();
+
+            if (!$lookup) {
+                $this->db->rollBack();
+                return [
+                    'ok'      => false,
+                    'message' => 'Sesi hold tidak ditemukan atau sudah berakhir.',
+                ];
+            }
+
+            $lockedTcId = (int) $lookup['ticket_category_id'];
+            $stmtLockTc = $this->db->prepare('SELECT id FROM ticket_categories WHERE id = :id FOR UPDATE');
+            $stmtLockTc->execute([':id' => $lockedTcId]);
+
+            $stmt = $this->db->prepare(
+                'SELECT id, ticket_category_id, jumlah, expires_at,
+                        (expires_at <= NOW()) AS is_expired
+                 FROM stock_transactions
+                 WHERE checkout_token = :token AND status_hold = "HOLD"
+                 ORDER BY id DESC
+                 LIMIT 1
                  FOR UPDATE'
             );
             $stmt->execute([':token' => $checkoutToken]);
@@ -351,7 +454,7 @@ class Order extends Model
                 ];
             }
 
-            if (strtotime($hold['expires_at']) <= time()) {
+            if ((int) $hold['is_expired'] === 1) {
                 $this->db->rollBack();
                 $this->releaseExpiredHolds((int) $hold['ticket_category_id']);
                 return [
@@ -455,16 +558,16 @@ class Order extends Model
             return false;
         }
 
-        $newExpiresAt = date('Y-m-d H:i:s', time() + $additionalSeconds);
+        $seconds = max(1, $additionalSeconds);
         $stmt = $this->db->prepare(
             'UPDATE stock_transactions
-             SET expires_at = :new_exp
-             WHERE checkout_token = :token AND status_hold = "HOLD"'
+             SET expires_at = DATE_ADD(NOW(), INTERVAL ' . $seconds . ' SECOND)
+             WHERE checkout_token = :token
+               AND status_hold = "HOLD"
+               AND expires_at > NOW()'
         );
-        return $stmt->execute([
-            ':new_exp' => $newExpiresAt,
-            ':token'   => $checkoutToken,
-        ]);
+        $stmt->execute([':token' => $checkoutToken]);
+        return $stmt->rowCount() > 0;
     }
 
     /**
@@ -508,11 +611,36 @@ class Order extends Model
                 throw new RuntimeException('Kategori tiket atau event tidak ditemukan.');
             }
 
+            // Idempotensi pembayaran: token yang sama tidak boleh membuat pesanan kedua.
+            if ($checkoutToken !== '') {
+                $stmtExisting = $this->db->prepare(
+                    'SELECT id, status FROM orders WHERE checkout_token = :token LIMIT 1'
+                );
+                $stmtExisting->execute([':token' => $checkoutToken]);
+                $existing = $stmtExisting->fetch();
+
+                if ($existing) {
+                    if (strcasecmp((string) $existing['status'], 'Lunas') !== 0) {
+                        throw new RuntimeException('Pesanan untuk sesi pembayaran ini sudah tidak aktif.');
+                    }
+
+                    $receipt = $this->buildReceiptForOrder((int) $existing['id']);
+                    if ($receipt === null) {
+                        throw new RuntimeException('Gagal memuat ulang invoice untuk sesi pembayaran ini.');
+                    }
+
+                    $this->db->commit();
+                    $receipt['idempotent_replay'] = true;
+                    return $receipt;
+                }
+            }
+
             // Check if there is an active hold for this checkout_token
             $activeHold = null;
             if ($checkoutToken !== '') {
                 $stmtHold = $this->db->prepare(
-                    'SELECT id, jumlah, status_hold, expires_at
+                    'SELECT id, jumlah, status_hold, expires_at,
+                            (expires_at <= NOW()) AS is_expired
                      FROM stock_transactions
                      WHERE checkout_token = :token AND ticket_category_id = :tcid AND status_hold = "HOLD"
                      ORDER BY id DESC LIMIT 1
@@ -526,11 +654,14 @@ class Order extends Model
             $isHoldingStock = false;
 
             if ($activeHold) {
-                if (strtotime((string) $activeHold['expires_at']) <= time()) {
+                if ((int) $activeHold['is_expired'] === 1) {
                     throw new RuntimeException('Waktu pemesanan habis. Silakan ulangi pemesanan.');
                 }
                 $isHoldingStock = true;
             } else {
+                if ($checkoutToken !== '') {
+                    throw new RuntimeException('Sesi hold tidak ditemukan atau sudah berakhir. Silakan ulangi pemesanan.');
+                }
                 if ($stokSisa < 1) {
                     throw new RuntimeException('Mohon maaf, tiket kategori ini sudah habis (BR-06).');
                 }
@@ -555,30 +686,31 @@ class Order extends Model
             $stmtOrder = $this->db->prepare(
                 'INSERT INTO orders (
                     nomor_invoice, akun_user_id, event_id, ticket_category_id, jumlah,
-                    subtotal, biaya_layanan, total, metode_pembayaran, status, cancel_code,
+                    subtotal, biaya_layanan, total, metode_pembayaran, status, cancel_code, checkout_token,
                     pemesan_nama, pemesan_tipe_identitas, pemesan_nomor_identitas, pemesan_email, pemesan_wa, created_at
                  ) VALUES (
                     :inv, :uid, :eid, :tcid, :jml,
-                    :sub, :fee, :tot, :metode, "Lunas", :cancel_code,
+                    :sub, :fee, :tot, :metode, "Lunas", :cancel_code, :checkout_token,
                     :pnama, :ptipe, :pno, :pemail, :pwa, NOW()
                  )'
             );
             $stmtOrder->execute([
-                ':inv'         => $nomorInvoice,
-                ':uid'         => $akunUserId,
-                ':eid'         => $eventId,
-                ':tcid'        => $ticketCategoryId,
-                ':jml'         => $jumlah,
-                ':sub'         => $subtotal,
-                ':fee'         => $biayaLayanan,
-                ':tot'         => $total,
-                ':metode'      => $metode,
-                ':cancel_code' => $cancelCode,
-                ':pnama'       => trim((string) ($buyer['nama'] ?? '')),
-                ':ptipe'       => trim((string) ($buyer['tipe_identitas'] ?? 'KTP')),
-                ':pno'         => trim((string) ($buyer['nomor_identitas'] ?? '')),
-                ':pemail'      => trim((string) ($buyer['email'] ?? '')),
-                ':pwa'         => trim((string) ($buyer['wa'] ?? '')),
+                ':inv'            => $nomorInvoice,
+                ':uid'            => $akunUserId,
+                ':eid'            => $eventId,
+                ':tcid'           => $ticketCategoryId,
+                ':jml'            => $jumlah,
+                ':sub'            => $subtotal,
+                ':fee'            => $biayaLayanan,
+                ':tot'            => $total,
+                ':metode'         => $metode,
+                ':cancel_code'    => $cancelCode,
+                ':checkout_token' => $checkoutToken !== '' ? $checkoutToken : null,
+                ':pnama'          => trim((string) ($buyer['nama'] ?? '')),
+                ':ptipe'          => trim((string) ($buyer['tipe_identitas'] ?? 'KTP')),
+                ':pno'            => trim((string) ($buyer['nomor_identitas'] ?? '')),
+                ':pemail'         => trim((string) ($buyer['email'] ?? '')),
+                ':pwa'            => trim((string) ($buyer['wa'] ?? '')),
             ]);
             $orderId = (int) $this->db->lastInsertId();
 
@@ -744,6 +876,109 @@ class Order extends Model
     }
 
     /**
+     * Membaca ulang invoice dari basis data untuk respons idempoten.
+     */
+    private function buildReceiptForOrder(int $orderId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT o.*, e.kode AS event_kode, e.nama AS event_nama, e.tanggal_label, e.jam_label,
+                    e.venue, e.kota, tc.nama AS kategori_tiket_nama, tc.stok_sisa, tc.status AS status_kategori
+             FROM orders o
+             JOIN events e ON e.id = o.event_id
+             JOIN ticket_categories tc ON tc.id = o.ticket_category_id
+             WHERE o.id = :id
+             LIMIT 1'
+        );
+        $stmt->execute([':id' => $orderId]);
+        $order = $stmt->fetch();
+
+        if (!$order) {
+            return null;
+        }
+
+        $stmtTickets = $this->db->prepare(
+            'SELECT kode_tiket, nama_pemegang, tipe_identitas, email, jenis_kelamin, wa
+             FROM tickets
+             WHERE order_id = :oid
+             ORDER BY id ASC'
+        );
+        $stmtTickets->execute([':oid' => $orderId]);
+        $ticketRows = $stmtTickets->fetchAll();
+
+        $tickets = [];
+        $totalTiket = (int) $order['jumlah'];
+        foreach ($ticketRows as $idx => $ticket) {
+            $tickets[] = [
+                'nomor_urut'     => $idx + 1,
+                'total_tiket'    => $totalTiket,
+                'kode_tiket'     => $ticket['kode_tiket'],
+                'nama_pemegang'  => $ticket['nama_pemegang'],
+                'tipe_identitas' => $ticket['tipe_identitas'],
+                'email'          => $ticket['email'],
+                'jenis_kelamin'  => $ticket['jenis_kelamin'],
+                'wa'             => $ticket['wa'],
+            ];
+        }
+
+        return [
+            'order_id'            => (int) $order['id'],
+            'nomor_invoice'       => $order['nomor_invoice'],
+            'cancel_code'         => $order['cancel_code'],
+            'tanggal_transaksi'   => date('j F Y • H:i', strtotime((string) $order['created_at'])) . ' WIB',
+            'event_id'            => (int) $order['event_id'],
+            'event_kode'          => $order['event_kode'],
+            'event_nama'          => $order['event_nama'],
+            'tanggal_label'       => $order['tanggal_label'],
+            'jam_label'           => $order['jam_label'],
+            'venue'               => $order['venue'],
+            'kota'                => $order['kota'],
+            'ticket_category_id'  => (int) $order['ticket_category_id'],
+            'kategori_tiket_nama' => $order['kategori_tiket_nama'],
+            'jumlah'              => (int) $order['jumlah'],
+            'subtotal'            => (int) $order['subtotal'],
+            'biaya_layanan'       => (int) $order['biaya_layanan'],
+            'total'               => (int) $order['total'],
+            'metode_pembayaran'   => $order['metode_pembayaran'],
+            'status'              => strtoupper((string) $order['status']),
+            'stok_sisa_baru'      => (int) $order['stok_sisa'],
+            'status_tiket_baru'   => $order['status_kategori'],
+            'pemesan'             => [
+                'nama'  => $order['pemesan_nama'],
+                'email' => $order['pemesan_email'],
+                'wa'    => $order['pemesan_wa'],
+            ],
+            'tickets'             => $tickets,
+        ];
+    }
+
+    /**
+     * Dipakai controller untuk mengembalikan invoice yang sama saat klien mengulang pembayaran.
+     */
+    public function findPaidOrderReceiptByToken(string $checkoutToken): ?array
+    {
+        $checkoutToken = trim($checkoutToken);
+        if ($checkoutToken === '') {
+            return null;
+        }
+
+        $stmt = $this->db->prepare(
+            'SELECT id FROM orders WHERE checkout_token = :token AND status = "Lunas" LIMIT 1'
+        );
+        $stmt->execute([':token' => $checkoutToken]);
+        $orderId = $stmt->fetchColumn();
+
+        if ($orderId === false) {
+            return null;
+        }
+
+        $receipt = $this->buildReceiptForOrder((int) $orderId);
+        if ($receipt !== null) {
+            $receipt['idempotent_replay'] = true;
+        }
+        return $receipt;
+    }
+
+    /**
      * Generate unique 6-character uppercase cancellation code (A-Z, 0-9)
      */
     public function generateUniqueCancelCode(): string
@@ -769,22 +1004,25 @@ class Order extends Model
     /**
      * Cari detail order berdasarkan cancel_code untuk prefill form pembatalan
      */
-    public function findOrderByCancelCode(string $code): ?array
+    public function findOrderByCancelCode(string $code, bool $forUpdate = false): ?array
     {
         $code = strtoupper(trim($code));
         if ($code === '') {
             return null;
         }
 
-        $stmt = $this->db->prepare(
-            'SELECT o.*, e.nama AS event_nama, e.kode AS event_kode, e.venue, e.kota,
-                    tc.nama AS kategori_tiket_nama, tc.harga AS harga_satuan
-             FROM orders o
-             JOIN events e ON e.id = o.event_id
-             JOIN ticket_categories tc ON tc.id = o.ticket_category_id
-             WHERE o.cancel_code = :code
-             LIMIT 1'
-        );
+        $sql = 'SELECT o.*, e.nama AS event_nama, e.kode AS event_kode, e.venue, e.kota,
+                       tc.nama AS kategori_tiket_nama, tc.harga AS harga_satuan
+                FROM orders o
+                JOIN events e ON e.id = o.event_id
+                JOIN ticket_categories tc ON tc.id = o.ticket_category_id
+                WHERE o.cancel_code = :code
+                LIMIT 1';
+        if ($forUpdate) {
+            $sql .= ' FOR UPDATE';
+        }
+
+        $stmt = $this->db->prepare($sql);
         $stmt->execute([':code' => $code]);
         $row = $stmt->fetch();
         return $row ?: null;
@@ -850,41 +1088,42 @@ class Order extends Model
             throw new \RuntimeException('Event yang dipesan harus dipilih.');
         }
 
-        // Cari pesanan berdasarkan cancel_code
-        $order = $this->findOrderByCancelCode($cancelCode);
-        if (!$order) {
-            throw new \RuntimeException('Kode unik pembatalan tidak cocok dengan data transaksi kami.');
-        }
-
-        // Verifikasi Nomor Invoice
-        if (strcasecmp((string) $order['nomor_invoice'], $nomorInvoice) !== 0) {
-            throw new \RuntimeException('Nomor invoice tidak cocok dengan kode unik pembatalan yang dimasukkan.');
-        }
-
-        // Verifikasi apakah sudah pernah dibatalkan
-        if (strcasecmp((string) $order['status'], 'Dibatalkan') === 0) {
-            $ref = $order['cancellation_ref'] ?: '-';
-            $tgl = $order['cancelled_at'] ?: 'sebelumnya';
-            throw new \RuntimeException("Pesanan ini sudah pernah dibatalkan sebelumnya pada {$tgl} (Ref: {$ref}).");
-        }
-
-        // Verifikasi Nama Pemesan (case-insensitive trim)
-        if (strcasecmp(trim((string) $order['pemesan_nama']), $namaInput) !== 0) {
-            throw new \RuntimeException('Nama pemesan tidak sesuai dengan data pemesanan faktur ini.');
-        }
-
-        // Verifikasi Email Pemesan (case-insensitive trim)
-        if (strcasecmp(trim((string) $order['pemesan_email']), $emailInput) !== 0) {
-            throw new \RuntimeException('Email pemesan tidak sesuai dengan data pemesanan faktur ini.');
-        }
-
-        // Verifikasi Event ID
-        if ((int) $order['event_id'] !== $eventIdInput) {
-            throw new \RuntimeException('Event yang dipilih tidak sesuai dengan data pemesanan faktur ini.');
-        }
-
         $this->db->beginTransaction();
         try {
+            // Kunci baris pesanan sejak awal transaksi. Dua permintaan pembatalan
+            // untuk pesanan yang sama akan berjalan berurutan, bukan check-then-act.
+            $order = $this->findOrderByCancelCode($cancelCode, true);
+            if (!$order) {
+                throw new \RuntimeException('Kode unik pembatalan tidak cocok dengan data transaksi kami.');
+            }
+
+            // Verifikasi Nomor Invoice
+            if (strcasecmp((string) $order['nomor_invoice'], $nomorInvoice) !== 0) {
+                throw new \RuntimeException('Nomor invoice tidak cocok dengan kode unik pembatalan yang dimasukkan.');
+            }
+
+            // Verifikasi apakah sudah pernah dibatalkan
+            if (strcasecmp((string) $order['status'], 'Dibatalkan') === 0) {
+                $ref = $order['cancellation_ref'] ?: '-';
+                $tgl = $order['cancelled_at'] ?: 'sebelumnya';
+                throw new \RuntimeException("Pesanan ini sudah pernah dibatalkan sebelumnya pada {$tgl} (Ref: {$ref}).");
+            }
+
+            // Verifikasi Nama Pemesan (case-insensitive trim)
+            if (strcasecmp(trim((string) $order['pemesan_nama']), $namaInput) !== 0) {
+                throw new \RuntimeException('Nama pemesan tidak sesuai dengan data pemesanan faktur ini.');
+            }
+
+            // Verifikasi Email Pemesan (case-insensitive trim)
+            if (strcasecmp(trim((string) $order['pemesan_email']), $emailInput) !== 0) {
+                throw new \RuntimeException('Email pemesan tidak sesuai dengan data pemesanan faktur ini.');
+            }
+
+            // Verifikasi Event ID
+            if ((int) $order['event_id'] !== $eventIdInput) {
+                throw new \RuntimeException('Event yang dipilih tidak sesuai dengan data pemesanan faktur ini.');
+            }
+
             // Generate cancellation ref (CXL-XXXXXX)
             $cancellationRef = 'CXL-' . strtoupper(substr(bin2hex(random_bytes(4)), 0, 6));
             $orderId = (int) $order['id'];
@@ -892,20 +1131,23 @@ class Order extends Model
             $jumlahTiket = (int) $order['jumlah'];
             $eventId = (int) $order['event_id'];
 
-            // 1. Update orders status to 'Dibatalkan'
+            // 1. Update orders status to 'Dibatalkan' dengan syarat status.
             $stmtUpdateOrder = $this->db->prepare(
                 'UPDATE orders
                  SET status = "Dibatalkan",
                      cancelled_at = NOW(),
                      cancellation_ref = :ref,
                      cancellation_reason = :reason
-                 WHERE id = :id'
+                 WHERE id = :id AND status <> "Dibatalkan"'
             );
             $stmtUpdateOrder->execute([
                 ':ref'    => $cancellationRef,
                 ':reason' => $alasan !== '' ? $alasan : 'Pembatalan mandiri oleh pelanggan',
                 ':id'     => $orderId,
             ]);
+            if ($stmtUpdateOrder->rowCount() === 0) {
+                throw new \RuntimeException('Pesanan ini sudah pernah dibatalkan sebelumnya.');
+            }
 
             // 2. Nonaktifkan tiket di tickets (status_checkin = 'Dibatalkan')
             $stmtUpdateTickets = $this->db->prepare(

@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS orders (
   metode_pembayaran VARCHAR(60) NOT NULL,
   status ENUM('Menunggu Pembayaran', 'Lunas', 'Kedaluwarsa', 'Gagal', 'Dibatalkan') NOT NULL DEFAULT 'Lunas',
   cancel_code VARCHAR(6) NULL UNIQUE,
+  checkout_token VARCHAR(64) DEFAULT NULL,
   cancelled_at DATETIME NULL,
   cancellation_ref VARCHAR(20) NULL,
   cancellation_reason TEXT NULL,
@@ -92,6 +93,7 @@ CREATE TABLE IF NOT EXISTS orders (
   pemesan_email VARCHAR(120) NOT NULL,
   pemesan_wa VARCHAR(40) NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_orders_checkout_token (checkout_token),
   CONSTRAINT fk_orders_event FOREIGN KEY (event_id) REFERENCES events(id) ON UPDATE CASCADE,
   CONSTRAINT fk_orders_tc FOREIGN KEY (ticket_category_id) REFERENCES ticket_categories(id) ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
